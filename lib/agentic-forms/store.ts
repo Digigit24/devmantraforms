@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import type {
+  DeliveryRecord,
   FormRecord,
   FormVersionRecord,
   ArtifactRecord,
@@ -21,6 +22,7 @@ interface StoreState {
   submissions: Map<string, SubmissionRecord>;
   artifacts: Map<string, ArtifactRecord>;
   apiKeys: Map<string, TenantApiKeyRecord>;
+  deliveries: Map<string, DeliveryRecord>;
 }
 
 declare global {
@@ -107,6 +109,7 @@ function createSeedStore(): StoreState {
   const submissions = new Map<string, SubmissionRecord>();
   const artifacts = new Map<string, ArtifactRecord>();
   const apiKeys = new Map<string, TenantApiKeyRecord>();
+  const deliveries = new Map<string, DeliveryRecord>();
 
   const formId = 'sample-hiring';
   const tenantId = 'tenant_demo';
@@ -143,7 +146,7 @@ function createSeedStore(): StoreState {
     created_at: createdAt,
   });
 
-  return { tenants, forms, versions, sessions, submissions, artifacts, apiKeys };
+  return { tenants, forms, versions, sessions, submissions, artifacts, apiKeys, deliveries };
 }
 
 export function getStore(): StoreState {
@@ -212,6 +215,16 @@ function createInMemoryRepository(state: StoreState): AgenticFormsRepository {
     saveArtifact: (artifact) => {
       state.artifacts.set(artifact.id, artifact);
     },
+
+    getDelivery: (submissionId) => state.deliveries.get(submissionId),
+    saveDelivery: (delivery) => {
+      state.deliveries.set(delivery.submission_id, delivery);
+    },
+    listDueDeliveries: (timestamp, limit) =>
+      [...state.deliveries.values()]
+        .filter((delivery) => delivery.status === 'pending' && delivery.next_attempt_at <= timestamp)
+        .sort((a, b) => a.next_attempt_at.localeCompare(b.next_attempt_at))
+        .slice(0, limit),
 
     saveApiKey: (apiKey) => {
       state.apiKeys.set(apiKey.id, apiKey);

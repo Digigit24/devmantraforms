@@ -1,5 +1,6 @@
 import type {
   ArtifactRecord,
+  DeliveryRecord,
   FormRecord,
   FormVersionRecord,
   SessionRecord,
@@ -45,6 +46,11 @@ export interface AgenticFormsRepository {
   getArtifact(artifactId: string): ArtifactRecord | undefined;
   getArtifactForTenant(artifactId: string, tenantId: string): ArtifactRecord | undefined;
   saveArtifact(artifact: ArtifactRecord): void;
+
+  // The outbox of submissions on their way to the CRM.
+  getDelivery(submissionId: string): DeliveryRecord | undefined;
+  saveDelivery(delivery: DeliveryRecord): void;
+  listDueDeliveries(timestamp: string, limit: number): DeliveryRecord[];
 
   // Tenant API keys. Only a hash is ever looked up or stored — see TenantApiKeyRecord.
   saveApiKey(apiKey: TenantApiKeyRecord): void;

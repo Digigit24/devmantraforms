@@ -16,8 +16,9 @@ export default async function PublicFormPage({ params }: PageProps) {
   const { formId } = await params;
   try {
     const form = getForm(formId);
-    if (form.status !== 'published') notFound();
-    return <PublicFormRunner form={form} />;
+    if (form.status !== 'published' || !form.current_version) notFound();
+    // Only the published version is handed to the browser, never the draft being edited.
+    return <PublicFormRunner formId={form.id} schema={form.current_version.schema} />;
   } catch {
     notFound();
   }

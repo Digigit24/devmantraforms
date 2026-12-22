@@ -118,7 +118,7 @@ export function createCeliyoMcpServer(): McpServer {
     'create_form',
     {
       title: 'Create form',
-      description: 'Create a new draft form for the authenticated tenant, with any combination of the supported question types (short_text, long_text, email, number, single_select, multi_select, date, rating, file_upload, video_response, consent). The form starts as a draft — call publish_form to make it publicly reachable.',
+      description: 'Create a new draft form for the authenticated tenant, with any combination of the supported question types (short_text, long_text, email, phone, number, single_select, multi_select, date, rating, file_upload, video_response, consent). The form starts as a draft — call publish_form to make it publicly reachable.',
       inputSchema: CreateFormInputSchema.omit({ owner_id: true }).shape,
     },
     (args, extra: ToolExtra) => {

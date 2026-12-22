@@ -19,6 +19,7 @@ The UI, MCP clients, and future SDKs are clients of the runtime. They must not d
 - `Answer`: normalized value plus source, provenance, confidence, and verification state.
 - `Event`: append-only record of a state transition or external action.
 - `Submission`: completed session snapshot and result references.
+- `Delivery`: a submission on its way to Celiyo CRM (see `docs/CRM.md`).
 - `Action`: a permissioned side effect requested by a workflow.
 
 ## Design principles
