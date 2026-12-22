@@ -139,6 +139,19 @@ export interface SubmissionRecord {
   created_at: string;
 }
 
+// One submission on its way to the CRM. Written together with the submission and kept until
+// the CRM confirms it, so a CRM restart or a network fault never loses an enquiry.
+export interface DeliveryRecord {
+  submission_id: string;
+  tenant_id: string;
+  status: 'pending' | 'delivered' | 'failed';
+  attempts: number;
+  next_attempt_at: string;
+  last_error?: string;
+  created_at: string;
+  delivered_at?: string;
+}
+
 export interface NextStepQuestion {
   id: string;
   type: FormField['type'];
@@ -165,4 +178,6 @@ export interface PublishedFormView {
   current_version: FormVersionRecord | null;
   draft: FormSchemaDefinition;
   policy: FormPolicy;
+  created_at: string;
+  updated_at: string;
 }

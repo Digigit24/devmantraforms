@@ -4,6 +4,7 @@ export const FIELD_TYPES = [
   'short_text',
   'long_text',
   'email',
+  'phone',
   'number',
   'single_select',
   'multi_select',

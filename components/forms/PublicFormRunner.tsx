@@ -1,12 +1,26 @@
 'use client';
 
-import { useMemo, useState } from 'react';
-import type { AnswerValue } from '@/lib/agentic-forms/schema';
-import type { ArtifactRecord, NextStepResponse, PublishedFormView, SubmissionRecord } from '@/lib/agentic-forms/types';
+import { useState, type FormEvent } from 'react';
+import {
+  DEFAULT_RATING_MAX,
+  DEFAULT_RATING_MIN,
+  findNextField,
+  normalizeAnswer,
+  toQuestion,
+  validateAnswer,
+  type GivenAnswer,
+} from '@/lib/agentic-forms/flow';
+import type { AnswerValue, FormSchemaDefinition } from '@/lib/agentic-forms/schema';
+import type { ArtifactRecord, NextStepQuestion, NextStepResponse, SubmissionRecord } from '@/lib/agentic-forms/types';
 
 interface Props {
-  form: PublishedFormView;
+  formId: string;
+  schema: FormSchemaDefinition;
+  /** Runs the form entirely in the browser: no session, no upload, nothing saved. */
+  preview?: boolean;
 }
+
+type Step = NextStepResponse['step'];
 
 interface StartResponse {
   next_step: NextStepResponse;
@@ -23,37 +37,55 @@ interface ArtifactUploadResponse {
   error?: { message?: string };
 }
 
-export default function PublicFormRunner({ form }: Props) {
-  const [nextStep, setNextStep] = useState<NextStepResponse | null>(null);
-  const [value, setValue] = useState<string>('');
+const INPUT_CLASS = 'w-full rounded-md border border-slate-300 p-3 outline-none focus:border-brand-blue';
+const CHOICE_CLASS =
+  'flex cursor-pointer items-center gap-3 rounded-md border border-slate-200 p-3 hover:border-slate-300 has-[:checked]:border-brand-blue has-[:checked]:bg-blue-50';
+const MAX_RATING_BUTTONS = 10;
+
+export default function PublicFormRunner({ formId, schema, preview = false }: Props) {
+  const [step, setStep] = useState<Step | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [previewAnswers, setPreviewAnswers] = useState<GivenAnswer[]>([]);
+  const [value, setValue] = useState('');
   const [multiValue, setMultiValue] = useState<string[]>([]);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [submission, setSubmission] = useState<SubmissionRecord | null>(null);
-  const fieldStep = nextStep?.step.type !== 'completion' ? nextStep?.step : null;
-  const isCompleteStep = nextStep?.step.type === 'completion';
-  const title = form.current_version?.schema.title ?? form.draft.title;
-  const description = form.current_version?.schema.description ?? form.draft.description;
-  const progress = useMemo(() => {
-    if (!fieldStep || !form.current_version) return isCompleteStep ? 100 : 0;
-    const fields = form.current_version.schema.fields;
-    const index = fields.findIndex((field) => field.id === fieldStep.id);
-    return Math.max(5, Math.round((index / Math.max(1, fields.length)) * 100));
-  }, [fieldStep, form.current_version, isCompleteStep]);
+  const [isSubmitted, setIsSubmitted] = useState(false);
 
-  async function start() {
+  const question = step && step.type !== 'completion' ? step : null;
+  const isCompleteStep = step?.type === 'completion';
+  const questionIndex = question ? schema.fields.findIndex((field) => field.id === question.id) : -1;
+  const progress = isCompleteStep
+    ? 100
+    : question
+      ? Math.max(5, Math.round((questionIndex / Math.max(1, schema.fields.length)) * 100))
+      : 0;
+
+  function show(next: Step) {
+    setStep(next);
+    setValue('');
+    setMultiValue([]);
+    setSelectedFile(null);
+  }
+
+  function showPreviewStep(answers: GivenAnswer[]) {
+    setPreviewAnswers(answers);
+    const next = findNextField(schema.fields, answers);
+    show(next ? toQuestion(next) : { type: 'completion', prompt: 'All required steps have been answered.' });
+  }
+
+  function restartPreview() {
+    setError(null);
+    setIsSubmitted(false);
+    showPreviewStep([]);
+  }
+
+  async function attempt(action: () => Promise<void>) {
     setIsBusy(true);
     setError(null);
     try {
-      const response = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ form_id: form.id }),
-      });
-      const data = await response.json() as StartResponse;
-      if (!response.ok) throw new Error('Could not start session.');
-      setNextStep(data.next_step);
+      await action();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Something went wrong.');
     } finally {
@@ -61,78 +93,98 @@ export default function PublicFormRunner({ form }: Props) {
     }
   }
 
-  async function submit() {
-    if (!fieldStep || !nextStep) return;
-    setIsBusy(true);
-    setError(null);
-    try {
-      const answerValue = await buildAnswerValue(fieldStep.type, fieldStep.id);
-      const response = await fetch(`/api/sessions/${nextStep.session_id}/answer`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          field_id: fieldStep.id,
-          value: answerValue,
-          idempotency_key: `${fieldStep.id}-${Date.now()}`,
-        }),
-      });
-      const data = await response.json() as AnswerResponse;
-      if (!response.ok || !data.next_step) throw new Error(data.error?.message ?? 'Answer was not accepted.');
-      setNextStep(data.next_step);
-      setValue('');
-      setMultiValue([]);
-      setSelectedFile(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong.');
-    } finally {
-      setIsBusy(false);
+  async function start() {
+    if (preview) return showPreviewStep([]);
+    const response = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        form_id: formId,
+        page_url: window.location.href.slice(0, 2000),
+        ...(document.referrer ? { referrer: document.referrer.slice(0, 2000) } : {}),
+      }),
+    });
+    if (!response.ok) throw new Error('This form could not be opened. Please try again.');
+    const data = await response.json() as StartResponse;
+    setSessionId(data.next_step.session_id);
+    show(data.next_step.step);
+  }
+
+  async function submit(current: NextStepQuestion) {
+    if (preview) {
+      const field = schema.fields.find((candidate) => candidate.id === current.id);
+      if (!field) return;
+      const given = normalizeAnswer(field, previewValue(current));
+      validateAnswer(field, given, previewAnswers, schema.fields);
+      return showPreviewStep([...previewAnswers, { field_id: field.id, value: given }]);
     }
+    if (!sessionId) return;
+    const data = await send('POST', {
+      field_id: current.id,
+      value: await buildAnswerValue(current, sessionId),
+      idempotency_key: `${current.id}-${Date.now()}`,
+    });
+    if (!data.next_step) throw new Error('Answer was not accepted.');
+    show(data.next_step.step);
   }
 
   async function complete() {
-    if (!nextStep) return;
-    setIsBusy(true);
-    setError(null);
-    try {
-      const response = await fetch(`/api/sessions/${nextStep.session_id}/answer`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'complete' }),
-      });
-      const data = await response.json() as AnswerResponse;
-      if (!response.ok || !data.submission) throw new Error(data.error?.message ?? 'Could not complete session.');
-      setSubmission(data.submission);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong.');
-    } finally {
-      setIsBusy(false);
-    }
+    if (!preview) await send('PATCH', { action: 'complete' });
+    setIsSubmitted(true);
   }
 
-  async function buildAnswerValue(fieldType: string, fieldId: string): Promise<AnswerValue> {
-    if (fieldType === 'number' || fieldType === 'rating') return value === '' ? '' : Number(value);
-    if (fieldType === 'consent') return value === 'true';
-    if (fieldType === 'multi_select') return multiValue;
-    if (fieldType === 'file_upload' || fieldType === 'video_response') {
-      if (!nextStep || !selectedFile) throw new Error('Choose a file before submitting.');
-      const artifact = await uploadArtifact(nextStep.session_id, fieldId, selectedFile, fieldType);
-      return {
-        artifact_id: artifact.id,
-        filename: artifact.filename,
-        content_type: artifact.content_type,
-        size_bytes: artifact.size_bytes,
-        ...(artifact.duration_seconds ? { duration_seconds: artifact.duration_seconds } : {}),
-      };
-    }
+  async function send(method: 'POST' | 'PATCH', body: Record<string, unknown>): Promise<AnswerResponse> {
+    const response = await fetch(`/api/sessions/${sessionId}/answer`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json() as AnswerResponse;
+    if (!response.ok) throw new Error(data.error?.message ?? 'Something went wrong. Please try again.');
+    return data;
+  }
+
+  /** The answer for every type whose value does not need an upload. */
+  function plainValue(current: NextStepQuestion): AnswerValue {
+    if (current.type === 'number' || current.type === 'rating') return value === '' ? '' : Number(value);
+    if (current.type === 'consent') return value === 'true';
+    if (current.type === 'multi_select') return multiValue;
     return value;
   }
 
-  async function uploadArtifact(sessionId: string, fieldId: string, file: File, fieldType: string) {
+  function previewValue(current: NextStepQuestion): AnswerValue {
+    if (!isFileQuestion(current)) return plainValue(current);
+    if (!selectedFile) return '';
+    return {
+      artifact_id: 'preview',
+      filename: selectedFile.name,
+      content_type: selectedFile.type || 'application/octet-stream',
+      size_bytes: selectedFile.size,
+    };
+  }
+
+  async function buildAnswerValue(current: NextStepQuestion, session: string): Promise<AnswerValue> {
+    if (!isFileQuestion(current)) return plainValue(current);
+    if (!selectedFile) {
+      if (current.required) throw new Error('Choose a file before submitting.');
+      return '';
+    }
+    const artifact = await uploadArtifact(session, current, selectedFile);
+    return {
+      artifact_id: artifact.id,
+      filename: artifact.filename,
+      content_type: artifact.content_type,
+      size_bytes: artifact.size_bytes,
+      ...(artifact.duration_seconds ? { duration_seconds: artifact.duration_seconds } : {}),
+    };
+  }
+
+  async function uploadArtifact(session: string, current: NextStepQuestion, file: File) {
     const body = new FormData();
     body.append('file', file);
-    body.append('session_id', sessionId);
-    body.append('field_id', fieldId);
-    if (fieldType === 'video_response') body.append('duration_seconds', '1');
+    body.append('session_id', session);
+    body.append('field_id', current.id);
+    if (current.type === 'video_response') body.append('duration_seconds', '1');
 
     const response = await fetch('/api/artifacts/upload', { method: 'POST', body });
     const data = await response.json() as ArtifactUploadResponse;
@@ -142,101 +194,149 @@ export default function PublicFormRunner({ form }: Props) {
     return data.artifact;
   }
 
+  /** Preview only: look at the next question without giving a valid answer to this one. */
+  function skip(current: NextStepQuestion) {
+    setError(null);
+    const skipped: AnswerValue = current.type === 'consent' ? true : current.options?.[0]?.value ?? '';
+    showPreviewStep([...previewAnswers, { field_id: current.id, value: skipped }]);
+  }
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (question && !isBusy) void attempt(() => submit(question));
+  }
+
   return (
     <main className="min-h-screen bg-[#f6f7fb] px-5 py-8 text-[#182033]">
       <div className="mx-auto max-w-2xl">
+        {preview && (
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-lg bg-amber-50 px-4 py-2 text-sm text-amber-900">
+            <span>Preview. Nothing you enter is saved.</span>
+            {step && (
+              <button type="button" onClick={restartPreview} className="font-semibold underline underline-offset-2">
+                Start again
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="rounded-lg border border-slate-200 bg-white p-6">
-          <p className="text-xs font-semibold uppercase tracking-widest text-brand-blue">Public form</p>
-          <h1 className="mt-2 font-heading text-3xl font-black">{title}</h1>
-          {description && <p className="mt-2 text-sm leading-6 text-slate-600">{description}</p>}
-          <div className="mt-5 h-2 overflow-hidden rounded-full bg-slate-100">
+          <h1 className="font-heading text-3xl font-black">{schema.title}</h1>
+          {schema.description && <p className="mt-2 whitespace-pre-line text-sm leading-6 text-slate-600">{schema.description}</p>}
+          <div
+            role="progressbar"
+            aria-label="Progress"
+            aria-valuenow={progress}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="mt-5 h-2 overflow-hidden rounded-full bg-slate-100"
+          >
             <div className="h-full bg-brand-blue transition-all" style={{ width: `${progress}%` }} />
           </div>
         </div>
 
         <div className="mt-5 rounded-lg border border-slate-200 bg-white p-6">
-          {!nextStep && !submission && (
+          {!step && !isSubmitted && (
             <button
               type="button"
-              onClick={() => void start()}
-              disabled={isBusy || form.status !== 'published'}
+              onClick={() => void attempt(start)}
+              disabled={isBusy}
               className="w-full rounded-md bg-brand-blue px-5 py-3 font-semibold text-white disabled:opacity-50"
             >
-              Start response
+              Start
             </button>
           )}
 
-          {fieldStep && !submission && (
-            <div>
-              <p className="text-sm font-semibold text-slate-500">{fieldStep.type}</p>
-              <h2 className="mt-2 font-heading text-2xl font-black">{fieldStep.prompt}</h2>
-              {fieldStep.description && <p className="mt-2 text-sm text-slate-600">{fieldStep.description}</p>}
-              <div className="mt-5">{renderInput(fieldStep)}</div>
-              <button
-                type="button"
-                onClick={() => void submit()}
-                disabled={isBusy}
-                className="mt-5 rounded-md bg-navy-deep px-5 py-3 text-sm font-semibold text-white disabled:opacity-50"
-              >
-                Submit answer
-              </button>
-            </div>
+          {question && !isSubmitted && (
+            <form key={question.id} onSubmit={onSubmit} noValidate>
+              <h2 id="question" className="font-heading text-2xl font-black">
+                {question.prompt}
+                {!question.required && <span className="ml-2 font-body text-sm font-normal text-slate-500">(optional)</span>}
+              </h2>
+              {question.description && <p id="question-help" className="mt-2 text-sm text-slate-600">{question.description}</p>}
+              <div className="mt-5">{renderInput(question)}</div>
+              <div className="mt-5 flex items-center gap-4">
+                <button
+                  type="submit"
+                  disabled={isBusy}
+                  className="rounded-md bg-navy-deep px-5 py-3 text-sm font-semibold text-white disabled:opacity-50"
+                >
+                  Next
+                </button>
+                {preview && question.required && (
+                  <button type="button" onClick={() => skip(question)} className="text-sm text-slate-600 underline underline-offset-2">
+                    Skip in preview
+                  </button>
+                )}
+              </div>
+            </form>
           )}
 
-          {isCompleteStep && !submission && (
+          {isCompleteStep && !isSubmitted && (
             <div>
               <h2 className="font-heading text-2xl font-black">Ready to submit</h2>
-              <p className="mt-2 text-sm text-slate-600">All visible questions are answered.</p>
+              <p className="mt-2 text-sm text-slate-600">You have answered every question.</p>
               <button
                 type="button"
-                onClick={() => void complete()}
+                onClick={() => void attempt(complete)}
                 disabled={isBusy}
-                className="mt-5 rounded-md bg-emerald-600 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50"
+                className="mt-5 rounded-md bg-emerald-700 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50"
               >
-                Complete submission
+                Submit
               </button>
             </div>
           )}
 
-          {submission && (
+          {isSubmitted && (
             <div>
               <h2 className="font-heading text-2xl font-black">Thank you. Your response has been submitted successfully.</h2>
-              <p className="mt-2 text-sm text-slate-600">Submission ID: {submission.id}</p>
-              <p className="mt-5 text-sm text-slate-500">You can now close this page.</p>
+              <p className="mt-2 text-sm text-slate-600">
+                {preview ? 'This was a preview, so nothing was saved.' : 'You can now close this page.'}
+              </p>
             </div>
           )}
 
-          {error && <p className="mt-5 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+          {error && <p role="alert" className="mt-5 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
         </div>
       </div>
     </main>
   );
 
-  function renderInput(step: NonNullable<typeof fieldStep>) {
-    if (step.type === 'single_select') {
+  function renderInput(current: NextStepQuestion) {
+    const described = {
+      'aria-labelledby': 'question',
+      ...(current.description ? { 'aria-describedby': 'question-help' } : {}),
+    };
+    if (current.type === 'single_select') {
       return (
-        <div className="grid gap-2">
-          {step.options?.map((option) => (
-            <label key={option.value} className="flex items-center gap-2 rounded-md border border-slate-200 p-3">
-              <input type="radio" name={step.id} value={option.value} onChange={(event) => setValue(event.target.value)} />
+        <div role="radiogroup" {...described} className="grid gap-2">
+          {current.options?.map((option) => (
+            <label key={option.value} className={CHOICE_CLASS}>
+              <input
+                type="radio"
+                name={current.id}
+                value={option.value}
+                checked={value === option.value}
+                onChange={() => setValue(option.value)}
+              />
               <span>{option.label}</span>
             </label>
           ))}
         </div>
       );
     }
-    if (step.type === 'multi_select') {
+    if (current.type === 'multi_select') {
       return (
-        <div className="grid gap-2">
-          {step.options?.map((option) => (
-            <label key={option.value} className="flex items-center gap-2 rounded-md border border-slate-200 p-3">
+        <div role="group" {...described} className="grid gap-2">
+          {current.options?.map((option) => (
+            <label key={option.value} className={CHOICE_CLASS}>
               <input
                 type="checkbox"
-                value={option.value}
+                checked={multiValue.includes(option.value)}
                 onChange={(event) => {
-                  setMultiValue((current) => event.target.checked
-                    ? [...current, option.value]
-                    : current.filter((item) => item !== option.value));
+                  setMultiValue((chosen) => event.target.checked
+                    ? [...chosen, option.value]
+                    : chosen.filter((item) => item !== option.value));
                 }}
               />
               <span>{option.label}</span>
@@ -245,35 +345,83 @@ export default function PublicFormRunner({ form }: Props) {
         </div>
       );
     }
-    if (step.type === 'consent') {
+    if (current.type === 'consent') {
       return (
-        <label className="flex items-center gap-3 rounded-md border border-slate-200 p-3">
-          <input type="checkbox" checked={value === 'true'} onChange={(event) => setValue(event.target.checked ? 'true' : 'false')} />
+        <label className={CHOICE_CLASS}>
+          <input
+            type="checkbox"
+            checked={value === 'true'}
+            onChange={(event) => setValue(event.target.checked ? 'true' : 'false')}
+          />
           <span>I agree</span>
         </label>
       );
     }
-    if (step.type === 'file_upload' || step.type === 'video_response') {
+    if (current.type === 'rating') {
+      const min = current.validation.min ?? DEFAULT_RATING_MIN;
+      const max = current.validation.max ?? DEFAULT_RATING_MAX;
+      if (Number.isInteger(min) && Number.isInteger(max) && max >= min && max - min <= MAX_RATING_BUTTONS) {
+        return (
+          <div role="radiogroup" {...described} className="flex flex-wrap gap-2">
+            {Array.from({ length: max - min + 1 }, (_, index) => String(min + index)).map((score) => (
+              <label key={score} className={`${CHOICE_CLASS} min-w-12 justify-center`}>
+                <input
+                  type="radio"
+                  name={current.id}
+                  value={score}
+                  checked={value === score}
+                  onChange={() => setValue(score)}
+                  className="sr-only"
+                />
+                <span>{score}</span>
+              </label>
+            ))}
+          </div>
+        );
+      }
+    }
+    if (isFileQuestion(current)) {
       return (
         <input
           type="file"
-          accept={step.type === 'video_response' ? 'video/*' : undefined}
-          capture={step.type === 'video_response' ? 'user' : undefined}
-          onChange={(event) => {
-            const file = event.target.files?.[0] ?? null;
-            setSelectedFile(file);
-            setValue(file?.name ?? '');
-          }}
-          className="w-full rounded-md border border-slate-300 p-3"
+          {...described}
+          accept={current.type === 'video_response' ? 'video/*' : undefined}
+          capture={current.type === 'video_response' ? 'user' : undefined}
+          onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
+          className={INPUT_CLASS}
+        />
+      );
+    }
+    if (current.type === 'long_text') {
+      return (
+        <textarea
+          {...described}
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+          className={`${INPUT_CLASS} min-h-32`}
         />
       );
     }
     return (
-      <textarea
+      <input
+        {...described}
+        {...textInputProps(current.type)}
         value={value}
         onChange={(event) => setValue(event.target.value)}
-        className="min-h-32 w-full rounded-md border border-slate-300 p-3 outline-none focus:border-brand-blue"
+        className={INPUT_CLASS}
       />
     );
   }
+}
+
+function isFileQuestion(question: NextStepQuestion): boolean {
+  return question.type === 'file_upload' || question.type === 'video_response';
+}
+
+function textInputProps(type: NextStepQuestion['type']) {
+  if (type === 'email') return { type: 'email', autoComplete: 'email', inputMode: 'email' } as const;
+  if (type === 'phone') return { type: 'tel', autoComplete: 'tel', inputMode: 'tel' } as const;
+  if (type === 'date') return { type: 'date' } as const;
+  if (type === 'number' || type === 'rating') return { type: 'number', inputMode: 'decimal', step: 'any' } as const;
+  return { type: 'text' } as const;
 }

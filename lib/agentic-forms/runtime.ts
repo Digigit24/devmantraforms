@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import {
   CreateFormInputSchema,
   FormSchemaDefinitionSchema,
@@ -8,7 +7,18 @@ import {
   type FormField,
   type FormSchemaDefinition,
 } from './schema';
+import { isArtifactAnswerValue } from './answer-display';
 import { AgenticFormError, publicError } from './errors';
+import {
+  findNextField,
+  hasAnswer,
+  isEmptyAnswer,
+  isVisible,
+  normalizeAnswer,
+  toQuestion,
+  validateAnswer,
+} from './flow';
+import { queueDelivery } from './crm-delivery';
 import { createAnswer, createEvent, createId, getDefaultTenantId, getRepository, now } from './store';
 import { getArtifact, markArtifactAttached } from './storage';
 import type {
@@ -115,7 +125,34 @@ export function publishForm(formId: string, tenantId?: string): PublishedFormVie
   return toPublishedView(next);
 }
 
-export function startSession(formId: string, respondentId?: string, tenantId?: string): NextStepResponse {
+/** Takes a form offline without losing anything; restoring puts back the state it had. */
+export function setFormArchived(formId: string, archived: boolean, tenantId?: string): PublishedFormView {
+  const repo = getRepository();
+  const form = tenantId ? repo.getFormForTenant(formId, tenantId) : repo.getForm(formId);
+  if (!form) throw publicError('NOT_FOUND', 'Form was not found.', 404);
+  if ((form.status === 'archived') === archived) return toPublishedView(form);
+  const next: FormRecord = {
+    ...form,
+    status: archived ? 'archived' : form.current_version_id ? 'published' : 'draft',
+    updated_at: now(),
+  };
+  repo.saveForm(next);
+  return toPublishedView(next);
+}
+
+// Where the respondent opened the form. Kept on the session_started event so the lead that
+// a submission becomes can say which page and campaign it came from.
+export interface SessionOrigin {
+  page_url?: string;
+  referrer?: string;
+}
+
+export function startSession(
+  formId: string,
+  respondentId?: string,
+  tenantId?: string,
+  origin: SessionOrigin = {},
+): NextStepResponse {
   const repo = getRepository();
   const form = tenantId ? repo.getFormForTenant(formId, tenantId) : repo.getForm(formId);
   if (!form) throw publicError('NOT_FOUND', 'Form was not found.', 404);
@@ -136,7 +173,7 @@ export function startSession(formId: string, respondentId?: string, tenantId?: s
     created_at: now(),
     updated_at: now(),
   };
-  session.events.push(createEvent(sessionId, 'session_started', { form_id: formId }, { form_version_id: version.id }));
+  session.events.push(createEvent(sessionId, 'session_started', { form_id: formId, ...origin }, { form_version_id: version.id }));
   repo.saveSession(session);
   return getNextStep(sessionId);
 }
@@ -151,7 +188,7 @@ export function getSession(sessionId: string, tenantId?: string): SessionRecord 
 export function getNextStep(sessionId: string, tenantId?: string): NextStepResponse {
   const session = getSession(sessionId, tenantId);
   const version = getVersion(session.form_version_id);
-  const nextField = version.schema.fields.find((field) => isVisible(field, session.answers) && !hasAnswer(session.answers, field.id));
+  const nextField = findNextField(version.schema.fields, session.answers);
   const allowed = version.schema.policy.allowed_answer_modes;
 
   if (!nextField) {
@@ -168,15 +205,7 @@ export function getNextStep(sessionId: string, tenantId?: string): NextStepRespo
     session_id: session.id,
     schema_version: '1.0',
     status: session.status,
-    step: {
-      id: nextField.id,
-      type: nextField.type,
-      prompt: nextField.label,
-      description: nextField.description,
-      required: nextField.required,
-      options: nextField.options,
-      validation: nextField.validation,
-    },
+    step: toQuestion(nextField),
     allowed_answer_types: allowed,
     ...(nextField.type === 'video_response' ? { consent: { recording_required: true } } : {}),
   };
@@ -205,9 +234,7 @@ export function submitAnswer(
   if (!field) throw publicError('INVALID_INPUT', 'Unknown field id.', 400, 'field_id');
   if (!isVisible(field, session.answers)) throw publicError('INVALID_INPUT', 'Field is not currently visible.', 400, field.id);
 
-  if (field.type === 'email' && typeof data.value === 'string') {
-    data.value = data.value.trim();
-  }
+  data.value = normalizeAnswer(field, data.value);
   validateAnswer(field, data.value, session.answers, version.schema.fields);
   attachArtifactAnswerIfNeeded(session, field, data.value);
   const answer = createAnswer(field.id, data.value, source);
@@ -259,7 +286,10 @@ export function completeSession(sessionId: string, tenantId?: string): Submissio
     events: [...session.events, createEvent(session.id, 'session_completed')],
   };
   const existing = repo.findSubmissionBySession(sessionId);
-  if (existing) return existing;
+  if (existing) {
+    queueDelivery(existing);
+    return existing;
+  }
 
   const submission: SubmissionRecord = {
     id: createId('sub'),
@@ -273,6 +303,7 @@ export function completeSession(sessionId: string, tenantId?: string): Submissio
 
   repo.saveSession(nextSession);
   repo.saveSubmission(submission);
+  queueDelivery(submission);
   return submission;
 }
 
@@ -328,86 +359,15 @@ function toPublishedView(form: FormRecord): PublishedFormView {
     current_version: currentVersion,
     draft: form.draft,
     policy: form.draft.policy,
+    created_at: form.created_at,
+    updated_at: form.updated_at,
   };
-}
-
-function hasAnswer(answers: SessionAnswer[], fieldId: string) {
-  return answers.some((answer) => answer.field_id === fieldId);
-}
-
-function isVisible(field: FormField, answers: SessionAnswer[]) {
-  if (!field.visible_if) return true;
-  const prior = answers.find((answer) => answer.field_id === field.visible_if?.field_id);
-  if (!prior) return false;
-  const expected = field.visible_if.value;
-  const actual = prior.value;
-  if (field.visible_if.operator === 'equals') return actual === expected;
-  if (field.visible_if.operator === 'not_equals') return actual !== expected;
-  return Array.isArray(actual) && actual.includes(String(expected));
-}
-
-function validateAnswer(field: FormField, value: AnswerValue, answers: SessionAnswer[], fields: FormField[]) {
-  if (field.required && (value === '' || value === false || (Array.isArray(value) && value.length === 0))) {
-    throw publicError('INVALID_INPUT', 'This field is required.', 400, field.id);
-  }
-  if (field.type === 'email') {
-    if (typeof value !== 'string' || !z.string().email().safeParse(value).success) {
-      throw publicError('INVALID_INPUT', 'Please enter a valid email address.', 400, field.id);
-    }
-  }
-  if (field.type === 'date') {
-    if (typeof value !== 'string' || !z.string().date().safeParse(value).success) {
-      throw publicError('INVALID_INPUT', 'Expected a valid date (YYYY-MM-DD).', 400, field.id);
-    }
-  }
-  if ((field.type === 'short_text' || field.type === 'long_text') && typeof value === 'string') {
-    if (field.validation.min_length && value.length < field.validation.min_length) {
-      throw publicError('INVALID_INPUT', `Must be at least ${field.validation.min_length} characters.`, 400, field.id);
-    }
-    if (field.validation.max_length && value.length > field.validation.max_length) {
-      throw publicError('INVALID_INPUT', `Must be no more than ${field.validation.max_length} characters.`, 400, field.id);
-    }
-  }
-  if (field.type === 'number' && (field.required || value !== '')) {
-    if (typeof value !== 'number') {
-      throw publicError('INVALID_INPUT', 'Expected a number.', 400, field.id);
-    }
-    if (field.validation.min !== undefined && value < field.validation.min) {
-      throw publicError('INVALID_INPUT', `Must be at least ${field.validation.min}.`, 400, field.id);
-    }
-    if (field.validation.max !== undefined && value > field.validation.max) {
-      throw publicError('INVALID_INPUT', `Must be no more than ${field.validation.max}.`, 400, field.id);
-    }
-  }
-  if (field.type === 'rating' && (field.required || value !== '')) {
-    if (typeof value !== 'number') {
-      throw publicError('INVALID_INPUT', 'Expected a number.', 400, field.id);
-    }
-    if (field.validation.min !== undefined && value < field.validation.min) {
-      throw publicError('INVALID_INPUT', `Must be at least ${field.validation.min}.`, 400, field.id);
-    }
-    if (field.validation.max !== undefined && value > field.validation.max) {
-      throw publicError('INVALID_INPUT', `Must be no more than ${field.validation.max}.`, 400, field.id);
-    }
-  }
-  if (field.type === 'single_select') validateChoice(field, value);
-  if (field.type === 'multi_select') validateMultiChoice(field, value);
-  if (field.type === 'consent' && value !== true) {
-    throw publicError('CONSENT_REQUIRED', 'Consent is required for this step.', 400, field.id);
-  }
-  if (field.type === 'video_response') {
-    const consentFieldId = field.visible_if?.field_id;
-    const consentField = consentFieldId ? fields.find((candidate) => candidate.id === consentFieldId) : undefined;
-    const consentGiven =
-      consentField?.type === 'consent' &&
-      answers.some((answer) => answer.field_id === consentFieldId && answer.value === true);
-    if (!consentGiven) throw publicError('CONSENT_REQUIRED', 'Recording consent is required before video submission.', 400, field.id);
-  }
 }
 
 function attachArtifactAnswerIfNeeded(session: SessionRecord, field: FormField, value: AnswerValue) {
   if (field.type !== 'file_upload' && field.type !== 'video_response') return;
-  if (!isArtifactValue(value)) {
+  if (!field.required && isEmptyAnswer(value)) return;
+  if (!isArtifactAnswerValue(value)) {
     throw publicError('INVALID_INPUT', 'Expected an uploaded artifact reference.', 400, field.id);
   }
   const artifact = getArtifact(value.artifact_id);
@@ -421,21 +381,4 @@ function attachArtifactAnswerIfNeeded(session: SessionRecord, field: FormField, 
     throw publicError('INVALID_INPUT', `Video exceeds ${field.validation.max_duration_seconds} seconds.`, 400, field.id);
   }
   markArtifactAttached(artifact.id);
-}
-
-function isArtifactValue(value: AnswerValue): value is Extract<AnswerValue, { artifact_id: string }> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && 'artifact_id' in value;
-}
-
-function validateChoice(field: FormField, value: AnswerValue) {
-  if (typeof value !== 'string') throw publicError('INVALID_INPUT', 'Expected one selected option.', 400, field.id);
-  const allowed = field.options?.some((option) => option.value === value) ?? false;
-  if (!allowed) throw publicError('INVALID_INPUT', 'Selected option is not allowed.', 400, field.id);
-}
-
-function validateMultiChoice(field: FormField, value: AnswerValue) {
-  if (!Array.isArray(value)) throw publicError('INVALID_INPUT', 'Expected selected options.', 400, field.id);
-  const allowed = new Set(field.options?.map((option) => option.value) ?? []);
-  const invalid = value.find((item) => !allowed.has(item));
-  if (invalid) throw publicError('INVALID_INPUT', 'One or more selected options are not allowed.', 400, field.id);
 }

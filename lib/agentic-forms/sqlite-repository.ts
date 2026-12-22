@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import type { AgenticFormsRepository } from './repository';
 import type {
   ArtifactRecord,
+  DeliveryRecord,
   FormRecord,
   FormVersionRecord,
   SessionAnswer,
@@ -126,6 +127,18 @@ CREATE TABLE IF NOT EXISTS tenant_api_keys (
   last_used_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tenant_api_keys_tenant_id ON tenant_api_keys(tenant_id);
+
+CREATE TABLE IF NOT EXISTS crm_deliveries (
+  submission_id TEXT PRIMARY KEY REFERENCES submissions(id),
+  tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  status TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_crm_deliveries_due ON crm_deliveries(status, next_attempt_at);
 `;
 
 export interface SqliteRepositoryHandle extends AgenticFormsRepository {
@@ -244,6 +257,23 @@ export function createSqliteRepository(
         status = excluded.status
     `),
 
+    getDelivery: db.prepare('SELECT * FROM crm_deliveries WHERE submission_id = ?'),
+    listDueDeliveries: db.prepare(`
+      SELECT * FROM crm_deliveries
+      WHERE status = 'pending' AND next_attempt_at <= ?
+      ORDER BY next_attempt_at ASC LIMIT ?
+    `),
+    upsertDelivery: db.prepare(`
+      INSERT INTO crm_deliveries (submission_id, tenant_id, status, attempts, next_attempt_at, last_error, created_at, delivered_at)
+      VALUES (@submission_id, @tenant_id, @status, @attempts, @next_attempt_at, @last_error, @created_at, @delivered_at)
+      ON CONFLICT(submission_id) DO UPDATE SET
+        status = excluded.status,
+        attempts = excluded.attempts,
+        next_attempt_at = excluded.next_attempt_at,
+        last_error = excluded.last_error,
+        delivered_at = excluded.delivered_at
+    `),
+
     insertApiKey: db.prepare(`
       INSERT INTO tenant_api_keys (id, tenant_id, key_prefix, key_hint, key_hash, created_at, revoked_at, last_used_at)
       VALUES (@id, @tenant_id, @key_prefix, @key_hint, @key_hash, @created_at, @revoked_at, @last_used_at)
@@ -276,6 +306,19 @@ export function createSqliteRepository(
       created_at: row.created_at as string,
       revoked_at: (row.revoked_at as string | null) ?? undefined,
       last_used_at: (row.last_used_at as string | null) ?? undefined,
+    };
+  }
+
+  function rowToDelivery(row: Record<string, unknown>): DeliveryRecord {
+    return {
+      submission_id: row.submission_id as string,
+      tenant_id: row.tenant_id as string,
+      status: row.status as DeliveryRecord['status'],
+      attempts: row.attempts as number,
+      next_attempt_at: row.next_attempt_at as string,
+      last_error: (row.last_error as string | null) ?? undefined,
+      created_at: row.created_at as string,
+      delivered_at: (row.delivered_at as string | null) ?? undefined,
     };
   }
 
@@ -548,6 +591,25 @@ export function createSqliteRepository(
         created_at: artifact.created_at,
       });
     },
+
+    getDelivery: (submissionId) => {
+      const row = stmt.getDelivery.get(submissionId) as Record<string, unknown> | undefined;
+      return row ? rowToDelivery(row) : undefined;
+    },
+    saveDelivery: (delivery) => {
+      stmt.upsertDelivery.run({
+        submission_id: delivery.submission_id,
+        tenant_id: delivery.tenant_id,
+        status: delivery.status,
+        attempts: delivery.attempts,
+        next_attempt_at: delivery.next_attempt_at,
+        last_error: delivery.last_error ?? null,
+        created_at: delivery.created_at,
+        delivered_at: delivery.delivered_at ?? null,
+      });
+    },
+    listDueDeliveries: (timestamp, limit) =>
+      (stmt.listDueDeliveries.all(timestamp, limit) as Record<string, unknown>[]).map(rowToDelivery),
 
     saveApiKey: (apiKey) => {
       stmt.insertApiKey.run({

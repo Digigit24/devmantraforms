@@ -5,12 +5,19 @@ import { getSession, startSession } from '@/lib/agentic-forms/runtime';
 const StartSessionSchema = z.object({
   form_id: z.string().min(1),
   respondent_id: z.string().min(1).optional(),
+  page_url: z.string().max(2000).optional(),
+  referrer: z.string().max(2000).optional(),
 });
 
 export async function POST(request: Request) {
   try {
     const body = StartSessionSchema.parse(await request.json());
-    return jsonOk({ next_step: startSession(body.form_id, body.respondent_id) }, 201);
+    return jsonOk({
+      next_step: startSession(body.form_id, body.respondent_id, undefined, {
+        ...(body.page_url ? { page_url: body.page_url } : {}),
+        ...(body.referrer ? { referrer: body.referrer } : {}),
+      }),
+    }, 201);
   } catch (error) {
     return jsonError(error);
   }

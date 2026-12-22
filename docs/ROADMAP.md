@@ -55,7 +55,7 @@ This project is not only a form builder. It is an open protocol and runtime for 
 
 - Rubrics, competencies, scoring guidance, and evidence citations
 - Approval queues, assignments, routing, and notifications
-- Webhooks and adapters for email, Slack, Sheets, ATS, CRM, and storage
+- Webhooks and adapters for email, Slack, Sheets, ATS, CRM, and storage (Celiyo CRM: `docs/CRM.md`)
 - Human review and override with immutable audit history
 - Analytics for completion, drop-off, latency, and question quality
 - Hiring safeguards, retention rules, consent records, and data export/delete

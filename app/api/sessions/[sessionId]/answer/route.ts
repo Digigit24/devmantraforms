@@ -1,3 +1,5 @@
+import { after } from 'next/server';
+import { deliverDue } from '@/lib/agentic-forms/crm-delivery';
 import { jsonError, jsonOk } from '@/lib/agentic-forms/http';
 import { completeSession, getNextStep, pauseSession, resumeSession, submitAnswer } from '@/lib/agentic-forms/runtime';
 
@@ -30,7 +32,11 @@ export async function PATCH(request: Request, context: RouteContext) {
     const body = await request.json() as { action?: string };
     if (body.action === 'pause') return jsonOk({ next_step: pauseSession(sessionId) });
     if (body.action === 'resume') return jsonOk({ next_step: resumeSession(sessionId) });
-    if (body.action === 'complete') return jsonOk({ submission: completeSession(sessionId) });
+    if (body.action === 'complete') {
+      const submission = completeSession(sessionId);
+      after(deliverDue); // the respondent does not wait for the CRM
+      return jsonOk({ submission });
+    }
     return jsonOk({ error: { code: 'INVALID_INPUT', message: 'Unsupported action.' } }, 400);
   } catch (error) {
     return jsonError(error);
